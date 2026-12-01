@@ -8,6 +8,7 @@ from pathlib import PurePath
 import errno
 import fcntl
 import os
+import re
 from os import makedirs, replace
 import shutil
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,7 @@ import pyarrow.parquet as pq
 import requests
 import yaml
 from . import dpm_data
+from . import epics_data
 from .dpm_data import OUTPUT_FORMATS
 
 
@@ -169,12 +171,69 @@ def get_pace(args, config):
     return float(pace or 0)
 
 
-def existing_windows(output_path, file_extension):
-    """(start, duration) of every window that already has a file under output_path, in any
-    request-list version. Unfinished files end in .partial, so they never count."""
+VERSION_PART = re.compile(r'^v?\d+(_\d+)*$')
+LIST_NAME = re.compile(r'^[a-z][a-z0-9]*$')
+
+
+def list_of(file_name, file_extension):
+    """The request-list name a nanny file belongs to: None for an unnamed list (START-1_1_0.parquet, the
+    form before 1.11.0, still used by a config without local.name), 'epics' for START-epics-1_0_0.parquet;
+    False for a name of neither form (no START- prefix is checked here: callers parse it)."""
+    if not file_name.endswith(file_extension):
+        return False
+    rest = file_name[:-len(file_extension)].split('-')[1:]
+    if len(rest) == 1:  # any version, as before 1.11.0
+        return None
+    if len(rest) == 2 and LIST_NAME.match(rest[0]) and VERSION_PART.match(rest[1]):
+        return rest[0]
+    return False
+
+
+def ours(path, file_extension, list_name):
+    """True when the file belongs to the list named list_name (None: the unnamed list). Each list sees only
+    its own files, so two nannies sharing an output tree (ACNET and EPICS) never count each other's hour as
+    pulled (1.11.0; before, any file for a window counted)."""
+    return list_of(PurePath(path).name, file_extension) == list_name
+
+
+def get_list_name(args, config):
+    """The request list's name, from --list-name or local.name in the config, or None (unnamed). A named
+    list's files are START-<name>-<version>; its claims are START-<name>."""
+    name = args.get('list-name', args.get('list_name'))
+    if name is None:
+        name = (config.get('local') or {}).get('name')
+    if name is not None and not LIST_NAME.match(str(name)):
+        sys.exit(f'list name {name!r} must be lower-case letters and digits, starting with a letter.')
+    return name
+
+
+def get_source(args, config):
+    """Where the list is read from: 'acnet' (DPM and the data loggers, the default) or 'epics' (the ACSys
+    GraphQL archive, epics_data)."""
+    source = str(args.get('source', config.get('source', 'acnet'))).lower()
+    if source not in ('acnet', 'epics'):
+        sys.exit(f'source {source!r} must be acnet or epics.')
+    return source
+
+
+def get_deadline(args, config):
+    """Run time after which no new window is started, an ISO 8601 duration (e.g. PT45M) from --deadline or
+    `deadline` in the config, or None. Keeps an hourly run from running into the next."""
+    deadline = args.get('deadline', config.get('deadline'))
+    if deadline is None or isinstance(deadline, timedelta):
+        return deadline
+    text = str(deadline)
+    return isodate.parse_duration(text if text.startswith('P') else f'P{text}')
+
+
+def existing_windows(output_path, file_extension, list_name=None):
+    """(start, duration) of every window that already has a file of this request list under output_path, in
+    any version of the list. Unfinished files end in .partial, so they never count."""
     have = set()
     pattern = Path(output_path).joinpath('**', f'*{file_extension}')
     for path in glob(str(pattern), recursive=True):
+        if not ours(path, file_extension, list_name):
+            continue
         name = PurePath(path).name.split('-')[0]
         if 'P' not in name:
             continue
@@ -286,11 +345,9 @@ def claim(claims_dir, name):
         os.close(fd)
 
 
-def window_present(outputs_directory, start_time, duration, file_extension):
-    """True when the window has a delivered file, in any request-list version (as existing_windows)."""
-    pattern = create_structured_path(outputs_directory, start_time).joinpath(
-        f'{name_output_file(start_time, duration)}-*{file_extension}')
-    return bool(glob(str(pattern)))
+def window_present(outputs_directory, start_time, duration, file_extension, list_name=None):
+    """True when the window has a delivered file of this list, in any version (as existing_windows)."""
+    return bool(window_files(outputs_directory, start_time, duration, file_extension, list_name))
 
 
 def parquet_rows(path):
@@ -301,24 +358,27 @@ def parquet_rows(path):
         return None
 
 
-def window_files(outputs_directory, start_time, duration, file_extension):
+def window_files(outputs_directory, start_time, duration, file_extension, list_name=None):
     pattern = create_structured_path(outputs_directory, start_time).joinpath(
         f'{name_output_file(start_time, duration)}-*{file_extension}')
-    return sorted(glob(str(pattern)))
+    return sorted(f for f in glob(str(pattern)) if ours(f, file_extension, list_name))
 
 
-def window_filled(outputs_directory, start_time, duration, file_extension, refill_empty=False):
+def window_filled(outputs_directory, start_time, duration, file_extension, refill_empty=False, list_name=None):
     """As window_present; with refill_empty, a window whose files all hold no rows counts as missing."""
-    files = window_files(outputs_directory, start_time, duration, file_extension)
+    files = window_files(outputs_directory, start_time, duration, file_extension, list_name)
     if not refill_empty:
         return bool(files)
     return any(parquet_rows(f) != 0 for f in files)
 
 
-def empty_windows(output_path, file_extension):
-    """(start, duration) of every window whose files all hold no rows (Parquet only), for refill_empty."""
+def empty_windows(output_path, file_extension, list_name=None):
+    """(start, duration) of every window whose files of this list all hold no rows (Parquet only), for
+    refill_empty."""
     found = {}
     for path in glob(str(Path(output_path).joinpath('**', f'*{file_extension}')), recursive=True):
+        if not ours(path, file_extension, list_name):
+            continue
         name = PurePath(path).name.split('-')[0]
         try:
             start, duration = parse_iso(name)
@@ -329,9 +389,9 @@ def empty_windows(output_path, file_extension):
     return {key for key, empty in found.items() if empty}
 
 
-def drop_empty_files(outputs_directory, start_time, duration, file_extension, keep):
-    """After a refill delivered data, remove the window's older files that hold no rows."""
-    for f in window_files(outputs_directory, start_time, duration, file_extension):
+def drop_empty_files(outputs_directory, start_time, duration, file_extension, keep, list_name=None):
+    """After a refill delivered data, remove the window's older files of this list that hold no rows."""
+    for f in window_files(outputs_directory, start_time, duration, file_extension, list_name):
         if Path(f) != Path(keep) and parquet_rows(f) == 0:
             Path(f).unlink()
             logger.info('Replaced empty file %s.', f)
@@ -539,13 +599,18 @@ def get_data(**kwargs):
 
     output_format = get_output_format(kwargs, config)
     file_extension = OUTPUT_FORMATS[output_format]
+    list_name = get_list_name(kwargs, config)
+    source = get_source(kwargs, config)
+    if source == 'epics' and (output_format != 'parquet' or list_name is None):
+        sys.exit('source epics needs output format parquet and a list name (local.name), so its files never '
+                 'count as another list\'s.')
 
     # Windows run in UTC (1.9.0): every hour exists once, so no file holds the autumn time change's
     # repeated hour and none is skipped in spring. Files written before in host local time still count.
     now = datetime.now(timezone.utc)
     configured_start, start_duration = get_configured_start(kwargs, config)
     duration = get_duration_config(kwargs, config) or start_duration or timedelta(hours=1)
-    have = existing_windows(outputs_directory, file_extension)
+    have = existing_windows(outputs_directory, file_extension, list_name)
     # With no configured start, fill back to the earliest file already written, or else pull only
     # the newest whole window.
     start_time = configured_start or min(
@@ -562,7 +627,7 @@ def get_data(**kwargs):
     if refill:
         if output_format != 'parquet':
             sys.exit('refill-empty needs output format parquet.')
-        have -= empty_windows(outputs_directory, file_extension)
+        have -= empty_windows(outputs_directory, file_extension, list_name)
     retries = get_retry_empty(kwargs, config) if output_format == 'parquet' else (0, 0.0)
     windows = missing_windows(start_time, duration, now, have, (cutoff, end), split)
     logger.info('%s window(s) to pull since %s%s%s', len(windows), start_time,
@@ -576,31 +641,50 @@ def get_data(**kwargs):
     workbench = get_workbench(kwargs, config)
     makedirs(workbench, exist_ok=True)
     request_list_version = device_list_version.replace('.', '_')
+    if list_name is not None:
+        request_list_version = f'{list_name}-{request_list_version}'
+    claim_suffix = '' if list_name is None else f'-{list_name}'
+    epics_config = config.get('epics') if source == 'epics' else None
+    deadline = get_deadline(kwargs, config)
+    run_began = time.monotonic()
     pulled = None  # run time of the last pull, in seconds
     for start_time in windows:
+        if deadline is not None and time.monotonic() - run_began > deadline.total_seconds():
+            logger.info('Deadline %s reached: %s window(s) left for the next run.', deadline,
+                        len(windows) - windows.index(start_time))
+            break
         if pace and pulled is not None:
             logger.info('Pausing %.0f s (pace %s x the last pull, %.1f s).', pace * pulled, pace, pulled)
             time.sleep(pace * pulled)
             pulled = None
-        with claim(claims_dir, name_output_file(start_time, duration)) as claimed:
+        with claim(claims_dir, name_output_file(start_time, duration) + claim_suffix) as claimed:
             if not claimed:
                 logger.info('Skipping %s: another nanny holds its claim.', start_time)
                 continue
             # The list above is from the start of the run; another nanny may have filled it since.
-            if all(window_filled(outputs_directory, s, split or duration, file_extension, refill)
+            if all(window_filled(outputs_directory, s, split or duration, file_extension, refill, list_name)
                    for s in sub_windows(start_time, duration, split)):
                 logger.info('Skipping %s: delivered meanwhile.', start_time)
                 continue
             began = time.monotonic()
-            pull_window(start_time, duration, outputs_directory, request_list_version, file_extension,
-                        workbench, requests_list, output_format, split, claims_dir, retries, refill)
+            try:
+                pull_window(start_time, duration, outputs_directory, request_list_version, file_extension,
+                            workbench, requests_list, output_format, split, claims_dir, retries, refill,
+                            source, list_name, epics_config)
+            except epics_data.IncompleteWindow as error:
+                logger.warning('Not delivered, left for the next run: %s: %s', start_time, error)
+                pulled = time.monotonic() - began
+                continue
+            except epics_data.GatewayDown as error:
+                logger.error('Stopping the run: %s', error)
+                sys.exit(f'EPICS gateway down: {error}')
             pulled = time.monotonic() - began
             logger.info('Pulled %s in %.1f s.', name_output_file(start_time, duration), pulled)
 
 
 def pull_window(start_time, duration, outputs_directory, request_list_version, file_extension,
                 workbench, requests_list, output_format, split=None, claims_dir=None, retries=(0, 0.0),
-                refill=False):
+                refill=False, source='acnet', list_name=None, epics_config=None):
     """Pull one window into the workbench and deliver it to the output path (in parts, with a split).
 
     A reply with no rows is requested again up to retries[0] times, retries[1] seconds apart (dx-32 in
@@ -635,14 +719,24 @@ def pull_window(start_time, duration, outputs_directory, request_list_version, f
             logger.warning('Empty reply for %s; asking again in %.0f s (%s of %s).',
                            iso_datetime_duration, pause, attempt, tries)
             time.sleep(pause)
-        dpm_data.get_data(
-            start_date=start_time,
-            end_date=end_time,
-            device_file=requests_list,
-            output_file=work_file,
-            output_format=output_format,
-            debug=True
-        )
+        if source == 'epics':
+            if work_file.exists():
+                work_file.unlink()
+            try:
+                epics_data.get_data(start_time, end_time, requests_list, work_file, epics_config)
+            except (epics_data.IncompleteWindow, epics_data.GatewayDown):
+                if work_file.exists():
+                    work_file.unlink()
+                raise
+        else:
+            dpm_data.get_data(
+                start_date=start_time,
+                end_date=end_time,
+                device_file=requests_list,
+                output_file=work_file,
+                output_format=output_format,
+                debug=True
+            )
         if output_format != 'parquet' or parquet_rows(work_file) != 0:
             break
     else:
@@ -656,14 +750,15 @@ def pull_window(start_time, duration, outputs_directory, request_list_version, f
     if split is None:
         deliver(work_file, output_path_and_filename)
         if refill:
-            drop_empty_files(outputs_directory, start_time, duration, file_extension, output_path_and_filename)
+            drop_empty_files(outputs_directory, start_time, duration, file_extension, output_path_and_filename,
+                             list_name)
     else:
         deliver_split(work_file, start_time, duration, split, outputs_directory, request_list_version,
-                      file_extension, workbench, claims_dir, refill)
+                      file_extension, workbench, claims_dir, refill, list_name)
 
 
 def deliver_split(work_file, start_time, duration, split, outputs_directory, request_list_version,
-                  file_extension, workbench, claims_dir, refill=False):
+                  file_extension, workbench, claims_dir, refill=False, list_name=None):
     """Cut one pulled Parquet window into files of length split, and deliver each part that has no file yet.
 
     Each part is named and placed as if pulled on its own (20250303T010000ZPT1H-2_0_0.parquet), so readers
@@ -680,8 +775,8 @@ def deliver_split(work_file, start_time, duration, split, outputs_directory, req
     delivered = 0
     for k, start in enumerate(starts):
         name = name_output_file(start, split)
-        with claim(claims_dir, name) as claimed:
-            if not claimed or window_filled(outputs_directory, start, split, file_extension, refill):
+        with claim(claims_dir, name + ('' if list_name is None else f'-{list_name}')) as claimed:
+            if not claimed or window_filled(outputs_directory, start, split, file_extension, refill, list_name):
                 logger.info('Leaving part %s: another nanny holds or delivered it.', name)
                 continue
             if refill and not (part == k).any():
@@ -692,7 +787,8 @@ def deliver_split(work_file, start_time, duration, split, outputs_directory, req
             makedirs(directory, exist_ok=True)
             deliver(piece, directory.joinpath(piece.name))
             if refill:
-                drop_empty_files(outputs_directory, start, split, file_extension, directory.joinpath(piece.name))
+                drop_empty_files(outputs_directory, start, split, file_extension, directory.joinpath(piece.name),
+                                 list_name)
             delivered += 1
     Path(work_file).unlink()
     logger.info('Delivered %s of %s parts of %s.', delivered, len(starts), name_output_file(start_time, duration))
