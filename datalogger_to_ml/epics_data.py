@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 # Defaults; every one can be set in the config's `epics:` section. All are untested guesses except where noted.
 DEFAULTS = {
     'request-timeout': 300.0,  # s per channel and window: an hour took 5-15 s, a day up to ~20 s (2026-12-01)
-    'retries': 3,              # tries per channel, as surrogates/epics_pull.py in cmtf-twin
+    'retries': 3,              # tries per channel (untested guess)
     'retry-pause': 3.0,        # s, times the try number
     'request-pause': 0.5,      # s between channels, to keep the load gentle
     'breaker': 5,              # channels in a row failing every try: the gateway is taken as down
