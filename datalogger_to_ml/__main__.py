@@ -154,6 +154,22 @@ def main():
               '16 s pull (default: pace in config.yaml; no pause when unset).')
     )
     nanny_parser.add_argument(
+        '--source',
+        choices=['acnet', 'epics'],
+        help=('Where the request list is read from: acnet (DPM and the data loggers) or epics (the ACSys '
+              'GraphQL archive; needs the pixi epics environment). Default: source in config.yaml, else acnet.')
+    )
+    nanny_parser.add_argument(
+        '--list-name',
+        help=('Name of the request list (lower-case letters and digits): its files are START-<name>-<version> '
+              'and it sees only its own files and claims. Default: local.name in config.yaml; unnamed when unset.')
+    )
+    nanny_parser.add_argument(
+        '--deadline',
+        help=('Start no new window after this much run time, an ISO 8601 duration such as PT45M '
+              '(default: deadline in config.yaml; none when unset).')
+    )
+    nanny_parser.add_argument(
         '--output-format',
         type=str,
         choices=list(IMPLEMENTED_OUTPUT_FORMATS.keys()),

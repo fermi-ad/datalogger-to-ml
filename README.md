@@ -104,6 +104,57 @@ writer; running `catalog` under one shared `flock` keeps it to one writer.
     path: /data/nanny
 ```
 
+#### EPICS lists beside ACNET lists (1.11.0)
+
+DPM serves the ACNET data loggers but not EPICS history: a LOGGER request for an EPICS PV returns `DBM_NOPROP`. A
+config with `source: epics` reads its request list through the ACSys GraphQL archive instead
+(`datalogger_to_ml/epics_data.py`), with [py-gql-acsys](https://github.com/fermi-ad/py-gql-acsys). That package is
+not a dependency here: it is imported only by an EPICS run, so install it in the environment that runs one (for
+example a separate pixi project that depends on this package and on py-gql-acsys). An ACNET run never imports it.
+
+An EPICS list and an ACNET list can share an output path, claims directory, and catalog without either stopping
+the other:
+
+- **Named lists.** `local.name` (or `--list-name`), lower-case letters and digits, names the list. Its files are
+  `<START>-<name>-<version>.parquet` and its claims `<START>-<name>.lock`, and each list counts only its own files
+  as present: an EPICS hour never makes the ACNET list skip that hour, or the reverse. Unnamed lists behave as
+  before (`<START>-<version>`, any version counts). `source: epics` requires a name and Parquet.
+- **Failsafe reads.** One channel per request, in sequence, each with a wall-clock limit (`request-timeout`; a
+  stalled stream is closed) and retries. After `breaker` channels in a row fail every try, the gateway is taken as
+  down: the run stops with no file for that window, which the next run asks for again. A window with more than
+  `max-failed` failed channels is not delivered; with fewer, the failed requests are listed in the file's Parquet
+  metadata (`datalogger_to_ml.failed_requests`). Status replies from the archive are kept in
+  `datalogger_to_ml.status_replies`.
+- **Deadline.** `deadline` (or `--deadline`), an ISO 8601 duration, stops starting new windows after that much run
+  time, so an hourly run ends before the next. It works for any source.
+
+The archive records on change and returns each channel's last value before the window, stamped at its own time,
+so every file stands alone; the catalog counts that point as outside the window.
+
+```yaml
+---
+  source: epics
+  local:
+    file: epics_requests.txt    # one DRF per line; lines starting with # are skipped
+    version: 0.1.0
+    name: epics                 # files <START>-epics-0_1_0.parquet
+  start: 20261201T000000Z
+  duration: T1H
+  deadline: PT30M
+  claims: /var/tmp/nanny-claims # may be the ACNET list's: claims carry the list name
+  retry-empty: 0
+  output:
+    path: /data/nanny           # may be the ACNET list's
+    format: parquet
+  epics:                        # defaults shown; all untested guesses
+    request-timeout: 300        # s per channel and window
+    retries: 3
+    retry-pause: 3              # s, times the try number
+    request-pause: 0.5          # s between channels
+    breaker: 5
+    max-failed: 5
+```
+
 #### CLI arguments
 
 ##### Requests list
