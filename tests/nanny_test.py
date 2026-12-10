@@ -1,14 +1,18 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
+import errno
 import fcntl
 import logging
 import os
+import sys
+import time
 from datetime import datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pytest
 
-from datalogger_to_ml import nanny, h5_validator
+from datalogger_to_ml import __main__ as cli
+from datalogger_to_ml import h5_validator, nanny
 from datalogger_to_ml.dpm_data.dpm_data import _open_output
 
 HOUR = timedelta(hours=1)
@@ -17,6 +21,50 @@ UTC = timezone.utc
 
 def utcnow():
     return datetime.now(UTC)
+
+
+@pytest.fixture
+def workdir(tmp_path, monkeypatch):
+    """Run in tmp_path, with a one-line request list; returns tmp_path."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'requests.txt').write_text('M:OUTTMP\n')
+    return tmp_path
+
+
+@pytest.fixture
+def chicago(monkeypatch):
+    """Host local time in Chicago for one test."""
+    monkeypatch.setenv('TZ', 'America/Chicago')
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def write_rows(path, rows):
+    """A long table (device, Timestamps, Data) of the given rows, typed as the nanny writes it."""
+    pd.DataFrame(rows, columns=['device', 'Timestamps', 'Data']).astype(
+        {'device': str, 'Timestamps': 'int64', 'Data': float}).to_parquet(path, index=False)
+
+
+def _replies(monkeypatch, replies):
+    """Replace the logger read with one that writes the given row lists in turn, the last one repeating."""
+    calls = []
+
+    def fake_get_data(**kwargs):
+        write_rows(kwargs['output_file'], replies[min(len(calls), len(replies) - 1)])
+        calls.append(kwargs['start_date'])
+
+    monkeypatch.setattr(nanny.dpm_data, 'get_data', fake_get_data)
+    return calls
+
+
+def _empty_file(out, start, version='2_0_0'):
+    d = nanny.create_structured_path(out, start)
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f'{nanny.name_output_file(start, HOUR)}-{version}.parquet'
+    write_rows(f, [])
+    return f
 
 
 def test_missing_windows_newest_first_holes_included():
@@ -43,9 +91,8 @@ def test_existing_windows_any_version_never_partial(tmp_path):
 
 
 def _run_nanny(tmp_path, monkeypatch, **extra):
-    """Run nanny.get_data with the logger read replaced by one that just creates the file."""
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / 'requests.txt').write_text('M:OUTTMP\n')
+    """Run nanny.get_data in tmp_path (set up by the workdir fixture) with the logger read replaced by one that
+    just creates the file."""
     pulled = []
 
     def fake_get_data(**kwargs):
@@ -59,24 +106,24 @@ def _run_nanny(tmp_path, monkeypatch, **extra):
     return pulled
 
 
-def test_nanny_fills_holes_newest_first(tmp_path, monkeypatch):
+def test_nanny_fills_holes_newest_first(workdir, monkeypatch):
     newest = nanny.last_whole_window(utcnow(), HOUR)
     start = newest - 2 * HOUR
-    middle = nanny.create_structured_path(tmp_path / 'out', start + HOUR)
+    middle = nanny.create_structured_path(workdir / 'out', start + HOUR)
     middle.mkdir(parents=True)
     (middle / f'{nanny.name_output_file(start + HOUR, HOUR)}-1_0_0.parquet').touch()
 
-    pulled = _run_nanny(tmp_path, monkeypatch, start_time=start)
+    pulled = _run_nanny(workdir, monkeypatch, start_time=start)
 
     assert pulled == [newest, start]
-    names = sorted(p.name for p in (tmp_path / 'out').rglob('*') if p.is_file())
+    names = sorted(p.name for p in (workdir / 'out').rglob('*') if p.is_file())
     assert len(names) == 3 and not any(n.endswith('.partial') for n in names)
-    assert list((tmp_path / 'workbench').iterdir()) == []
+    assert list((workdir / 'workbench').iterdir()) == []
 
 
-def test_nanny_run_once_takes_only_the_newest(tmp_path, monkeypatch):
+def test_nanny_run_once_takes_only_the_newest(workdir, monkeypatch):
     newest = nanny.last_whole_window(utcnow(), HOUR)
-    pulled = _run_nanny(tmp_path, monkeypatch, start_time=newest - 3 * HOUR, run_once=True)
+    pulled = _run_nanny(workdir, monkeypatch, start_time=newest - 3 * HOUR, run_once=True)
     assert pulled == [newest]
 
 
@@ -103,10 +150,8 @@ def test_validate_reads_both_formats_in_subfolders(tmp_path, capsys):
     assert out.count('was successfully read') == 2
 
 
-def test_config_output_format_is_not_overridden_by_the_cli_default(tmp_path, monkeypatch):
+def test_config_output_format_is_not_overridden_by_the_cli_default(monkeypatch):
     """The nanny CLI used to pass --output-format hdf5 by default, which hid output.format in config.yaml."""
-    import sys
-    from datalogger_to_ml import __main__ as cli
     seen = {}
     monkeypatch.setattr(nanny, 'get_data', lambda **kw: seen.update(kw))
     monkeypatch.setattr(sys, 'argv', ['datalogger-to-ml', 'nanny'])
@@ -118,7 +163,6 @@ def test_config_output_format_is_not_overridden_by_the_cli_default(tmp_path, mon
 def test_deliver_across_filesystems_replaces_a_stale_partial(tmp_path, monkeypatch):
     """Across filesystems (EXDEV) the file is copied in as .partial, then renamed; a .partial left by an
     interrupted copy is removed first, since write-once storage cannot overwrite it."""
-    import errno
     work = tmp_path / 'workbench' / 'w.parquet'
     work.parent.mkdir()
     work.write_bytes(b'complete')
@@ -152,37 +196,37 @@ def test_get_recency_from_cli_or_config():
     assert nanny.get_recency({}, {'recency': 'T6H'}) == timedelta(hours=6)
 
 
-def test_backfill_leaves_the_recent_windows(tmp_path, monkeypatch):
+def test_backfill_leaves_the_recent_windows(workdir, monkeypatch):
     newest = nanny.last_whole_window(utcnow(), HOUR)
-    pulled = _run_nanny(tmp_path, monkeypatch, start_time=newest - 5 * HOUR, recency='PT3H')
+    pulled = _run_nanny(workdir, monkeypatch, start_time=newest - 5 * HOUR, recency='PT3H')
     # Windows ending within the last 3 h are the keep-up run's; the rest come newest first.
     assert pulled and all(w + HOUR <= utcnow() - 3 * HOUR for w in pulled)
     assert pulled == sorted(pulled, reverse=True) and pulled[-1] == newest - 5 * HOUR
     assert newest not in pulled and newest - HOUR not in pulled
 
 
-def test_a_claimed_window_is_skipped_and_claims_are_cleaned_up(tmp_path, monkeypatch):
+def test_a_claimed_window_is_skipped_and_claims_are_cleaned_up(workdir, monkeypatch):
     newest = nanny.last_whole_window(utcnow(), HOUR)
-    claims = tmp_path / 'claims'
+    claims = workdir / 'claims'
     claims.mkdir()
     held = claims / f'{nanny.name_output_file(newest, HOUR)}.lock'
     fd = os.open(held, os.O_CREAT | os.O_RDWR)
     fcntl.flock(fd, fcntl.LOCK_EX)  # another nanny is pulling the newest window
     try:
-        pulled = _run_nanny(tmp_path, monkeypatch, start_time=newest - HOUR, claims=claims)
+        pulled = _run_nanny(workdir, monkeypatch, start_time=newest - HOUR, claims=claims)
     finally:
         os.close(fd)
     assert pulled == [newest - HOUR]
     assert [p.name for p in claims.iterdir()] == [held.name]  # only the other's claim remains
 
 
-def test_a_window_delivered_meanwhile_is_not_pulled_again(tmp_path, monkeypatch):
+def test_a_window_delivered_meanwhile_is_not_pulled_again(workdir, monkeypatch):
     newest = nanny.last_whole_window(utcnow(), HOUR)
-    day = nanny.create_structured_path(tmp_path / 'out', newest)
+    day = nanny.create_structured_path(workdir / 'out', newest)
     day.mkdir(parents=True)
     (day / f'{nanny.name_output_file(newest, HOUR)}-1_0_0.parquet').touch()
     monkeypatch.setattr(nanny, 'existing_windows', lambda *a: set())  # the list predates that delivery
-    pulled = _run_nanny(tmp_path, monkeypatch, start_time=newest - HOUR)
+    pulled = _run_nanny(workdir, monkeypatch, start_time=newest - HOUR)
     assert pulled == [newest - HOUR]
 
 
@@ -196,34 +240,28 @@ def test_claim_is_exclusive_and_removed_on_release(tmp_path):
         assert anyone
 
 
-def test_names_carry_utc_and_old_local_names_still_count(tmp_path, monkeypatch):
-    monkeypatch.setenv('TZ', 'America/Chicago')
-    __import__('time').tzset()
-    try:
-        start = datetime(2026, 11, 1, 6, tzinfo=UTC)
-        assert nanny.name_output_file(start, HOUR) == '20261101T060000ZPT1H'
-        assert nanny.name_output_file(start, timedelta(days=7)) == '20261101T060000ZP7D'
-        assert nanny.parse_iso('20261101T060000ZP7D') == (start, timedelta(days=7))
-        day = tmp_path / '202611' / '01'
-        day.mkdir(parents=True)
-        # Before 1.9.0 the autumn time change's two 01:00 hours had one local name: it stands for the first.
-        (day / '20261101T010000PT1H-2_0_0.parquet').touch()
-        (day / '20261101T080000ZPT1H-1_0_0.parquet').touch()
-        have = nanny.existing_windows(tmp_path, '.parquet')
-        assert have == {(start, HOUR), (start + 2 * HOUR, HOUR)}
-        # The second 01:00 (CST, 07:00 UTC) is an hour of its own, missing until pulled.
-        assert nanny.missing_windows(start, HOUR, start + 3 * HOUR, have) == [start + HOUR]
-        assert nanny.get_configured_start({}, {'start': '20261105T000000'})[0] == datetime(2026, 11, 5, 6, tzinfo=UTC)
-        assert nanny.get_configured_start({}, {'start': '20261105T000000Z'})[0] == datetime(2026, 11, 5, tzinfo=UTC)
-    finally:
-        monkeypatch.undo()
-        __import__('time').tzset()
+def test_names_carry_utc_and_old_local_names_still_count(tmp_path, chicago):
+    start = datetime(2026, 11, 1, 6, tzinfo=UTC)
+    assert nanny.name_output_file(start, HOUR) == '20261101T060000ZPT1H'
+    assert nanny.name_output_file(start, timedelta(days=7)) == '20261101T060000ZP7D'
+    assert nanny.parse_iso('20261101T060000ZP7D') == (start, timedelta(days=7))
+    day = tmp_path / '202611' / '01'
+    day.mkdir(parents=True)
+    # Before 1.9.0 the autumn time change's two 01:00 hours had one local name: it stands for the first.
+    (day / '20261101T010000PT1H-2_0_0.parquet').touch()
+    (day / '20261101T080000ZPT1H-1_0_0.parquet').touch()
+    have = nanny.existing_windows(tmp_path, '.parquet')
+    assert have == {(start, HOUR), (start + 2 * HOUR, HOUR)}
+    # The second 01:00 (CST, 07:00 UTC) is an hour of its own, missing until pulled.
+    assert nanny.missing_windows(start, HOUR, start + 3 * HOUR, have) == [start + HOUR]
+    assert nanny.get_configured_start({}, {'start': '20261105T000000'})[0] == datetime(2026, 11, 5, 6, tzinfo=UTC)
+    assert nanny.get_configured_start({}, {'start': '20261105T000000Z'})[0] == datetime(2026, 11, 5, tzinfo=UTC)
 
 
 def test_utc_windows_cross_the_time_changes_without_doubles_or_gaps():
     # Chicago's 2026-11-01 has 25 hours and 2026-03-08 has 23; in UTC every hour is one window.
     for day, hours in (('2026-11-01', 25), ('2026-03-08', 23)):
-        local = datetime.fromisoformat(day).replace(tzinfo=__import__('zoneinfo').ZoneInfo('America/Chicago'))
+        local = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo('America/Chicago'))
         first, last = local.astimezone(UTC), (local + timedelta(days=1)).astimezone(UTC)
         windows = nanny.missing_windows(first, HOUR, last, set())
         assert len(windows) == hours and len(set(windows)) == hours
@@ -240,7 +278,7 @@ def test_end_stops_the_windows():
     assert nanny.get_configured_end({}, {}) is None
 
 
-def test_pace_rests_a_multiple_of_each_pull(tmp_path, monkeypatch):
+def test_pace_rests_a_multiple_of_each_pull(workdir, monkeypatch):
     clock = [0.0]
     rests = []
     monkeypatch.setattr(nanny.time, 'monotonic', lambda: clock[0])
@@ -253,7 +291,7 @@ def test_pace_rests_a_multiple_of_each_pull(tmp_path, monkeypatch):
 
     monkeypatch.setattr(nanny, 'pull_window', slow_pull)
     newest = nanny.last_whole_window(utcnow(), HOUR)
-    pulled = _run_nanny(tmp_path, monkeypatch, start_time=newest - 2 * HOUR, pace=4)
+    pulled = _run_nanny(workdir, monkeypatch, start_time=newest - 2 * HOUR, pace=4)
     assert len(pulled) == 3 and rests == [64.0, 64.0]  # no rest before the first window or after the last
     assert nanny.get_pace({}, {}) == 0 and nanny.get_pace({}, {'pace': 4}) == 4.0
 
@@ -264,20 +302,14 @@ def test_log_level_from_cli_else_config():
     assert nanny.get_log_level({'verbose': 0}, {}) == logging.WARNING
 
 
-def test_split_delivers_parts_named_as_hours_and_keeps_strays(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / 'requests.txt').write_text('M:OUTTMP\n')
+def test_split_delivers_parts_named_as_hours_and_keeps_strays(workdir, monkeypatch):
     start = datetime(2025, 3, 3, tzinfo=UTC)
     t0 = round(start.timestamp() * 1e6)
     us_h = 3600 * 10**6
     rows = [('A', t0 - 10**6, 0.0), ('A', t0, 1.0), ('B', t0 + us_h - 1, 2.0), ('A', t0 + us_h, 3.0),
             ('A', t0 + 3 * us_h + 10**6, 4.0)]  # one stray before the window and one after it
-
-    def fake_get_data(**kwargs):
-        pd.DataFrame(rows, columns=['device', 'Timestamps', 'Data']).to_parquet(kwargs['output_file'], index=False)
-
-    monkeypatch.setattr(nanny.dpm_data, 'get_data', fake_get_data)
-    out = tmp_path / 'out'
+    _replies(monkeypatch, [rows])
+    out = workdir / 'out'
     third = nanny.create_structured_path(out, start + 2 * HOUR)
     third.mkdir(parents=True)
     (third / f'{nanny.name_output_file(start + 2 * HOUR, HOUR)}-1_0_0.parquet').touch()  # the keep-up's
@@ -289,36 +321,20 @@ def test_split_delivers_parts_named_as_hours_and_keeps_strays(tmp_path, monkeypa
     first = pd.read_parquet(next(out.rglob('20250303T000000ZPT1H-v0_1_0.parquet')))
     assert first['Data'].tolist() == [0.0, 1.0, 2.0]
     assert pd.read_parquet(next(out.rglob('20250303T010000ZPT1H-v0_1_0.parquet')))['Data'].tolist() == [3.0]
-    assert list((tmp_path / 'workbench').iterdir()) == []
+    assert list((workdir / 'workbench').iterdir()) == []
     # All three parts present now: the window counts as present and is not pulled again.
     have = nanny.existing_windows(out, '.parquet')
     assert nanny.missing_windows(start, 3 * HOUR, start + 10 * HOUR, have, start + 3 * HOUR, split=HOUR) == []
     assert nanny.missing_windows(start, 3 * HOUR, start + 10 * HOUR, have, start + 3 * HOUR) == [start]
 
 
-def _replies(monkeypatch, replies):
-    """Replace the logger read with one that writes the given row lists in turn, the last one repeating."""
-    calls = []
-
-    def fake_get_data(**kwargs):
-        rows = replies[min(len(calls), len(replies) - 1)]
-        calls.append(kwargs['start_date'])
-        pd.DataFrame(rows, columns=['device', 'Timestamps', 'Data']).astype(
-            {'device': str, 'Timestamps': 'int64', 'Data': float}).to_parquet(kwargs['output_file'], index=False)
-
-    monkeypatch.setattr(nanny.dpm_data, 'get_data', fake_get_data)
-    return calls
-
-
-def test_an_empty_reply_is_asked_again_and_a_full_one_delivered(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / 'requests.txt').write_text('M:OUTTMP\n')
+def test_an_empty_reply_is_asked_again_and_a_full_one_delivered(workdir, monkeypatch):
     start = datetime(2026, 4, 14, 3, tzinfo=UTC)
     t0 = round(start.timestamp() * 1e6)
     calls = _replies(monkeypatch, [[], [('L:CPSI', t0, 1.0)]])
     rests = []
     monkeypatch.setattr(nanny.time, 'sleep', rests.append)
-    out = tmp_path / 'out'
+    out = workdir / 'out'
     nanny.get_data(output_path=out, requests_list='requests.txt', output_format='parquet',
                    start_time=start, end_time='20260414T040000Z', retry_pause=30)
     assert len(calls) == 2 and rests == [30.0]
@@ -326,13 +342,11 @@ def test_an_empty_reply_is_asked_again_and_a_full_one_delivered(tmp_path, monkey
     assert len(pd.read_parquet(f)) == 1
 
 
-def test_a_reply_still_empty_after_the_retries_is_delivered(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / 'requests.txt').write_text('M:OUTTMP\n')
+def test_a_reply_still_empty_after_the_retries_is_delivered(workdir, monkeypatch):
     start = datetime(2026, 7, 26, tzinfo=UTC)
     calls = _replies(monkeypatch, [[]])
     monkeypatch.setattr(nanny.time, 'sleep', lambda s: None)
-    out = tmp_path / 'out'
+    out = workdir / 'out'
     nanny.get_data(output_path=out, requests_list='requests.txt', output_format='parquet',
                    start_time=start, end_time='20260726T010000Z', retry_empty=3)
     assert len(calls) == 4
@@ -342,33 +356,19 @@ def test_a_reply_still_empty_after_the_retries_is_delivered(tmp_path, monkeypatc
     assert nanny.get_retry_empty({}, {'retry-empty': 0, 'retry-pause': 5}) == (0, 5.0)
 
 
-def _empty_file(out, start, version='2_0_0'):
-    d = nanny.create_structured_path(out, start)
-    d.mkdir(parents=True, exist_ok=True)
-    f = d / f'{nanny.name_output_file(start, HOUR)}-{version}.parquet'
-    pd.DataFrame({'device': pd.Series(dtype=str), 'Timestamps': pd.Series(dtype='int64'),
-                  'Data': pd.Series(dtype=float)}).to_parquet(f, index=False)
-    return f
-
-
-def test_refill_replaces_empty_files_only_with_data(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / 'requests.txt').write_text('M:OUTTMP\n')
+def test_refill_replaces_empty_files_only_with_data(workdir, monkeypatch):
     monkeypatch.setattr(nanny.time, 'sleep', lambda s: None)
     start = datetime(2026, 4, 14, 2, tzinfo=UTC)
     t0 = round(start.timestamp() * 1e6)
-    out = tmp_path / 'out'
+    out = workdir / 'out'
     empty_a = _empty_file(out, start)             # the reply will have data: replaced
     empty_b = _empty_file(out, start + HOUR)      # the reply stays empty: kept
-    full = _empty_file(out, start + 2 * HOUR)
-    pd.DataFrame([('A', t0 + 2 * 3600 * 10**6, 1.0)], columns=['device', 'Timestamps', 'Data']).to_parquet(full)
+    write_rows(_empty_file(out, start + 2 * HOUR), [('A', t0 + 2 * 3600 * 10**6, 1.0)])
     assert nanny.empty_windows(out, '.parquet') == {(start, HOUR), (start + HOUR, HOUR)}
 
     def reply(**kwargs):
         s = kwargs['start_date']
-        rows = [('A', round(s.timestamp() * 1e6), 2.0)] if s == start else []
-        pd.DataFrame(rows, columns=['device', 'Timestamps', 'Data']).astype(
-            {'Timestamps': 'int64', 'Data': float}).to_parquet(kwargs['output_file'], index=False)
+        write_rows(kwargs['output_file'], [('A', round(s.timestamp() * 1e6), 2.0)] if s == start else [])
         pulled.append(s)
 
     pulled = []
@@ -384,15 +384,13 @@ def test_refill_replaces_empty_files_only_with_data(tmp_path, monkeypatch):
     (new,) = [f for f in out.rglob(f'{nanny.name_output_file(start, HOUR)}-*.parquet')]
     assert pd.read_parquet(new)['Data'].tolist() == [2.0]
     assert nanny.empty_windows(out, '.parquet') == {(start + HOUR, HOUR)}
-    assert list((tmp_path / 'workbench').iterdir()) == []
+    assert list((workdir / 'workbench').iterdir()) == []
 
 
-def test_refill_with_split_replaces_only_the_parts_with_data(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / 'requests.txt').write_text('M:OUTTMP\n')
+def test_refill_with_split_replaces_only_the_parts_with_data(workdir, monkeypatch):
     start = datetime(2026, 4, 13, tzinfo=UTC)
     t0 = round(start.timestamp() * 1e6)
-    out = tmp_path / 'out'
+    out = workdir / 'out'
     for k in range(3):
         _empty_file(out, start + k * HOUR)
     _replies(monkeypatch, [[('A', t0 + 3600 * 10**6 + 5, 1.0)]])  # data in the middle hour only
@@ -405,7 +403,6 @@ def test_refill_with_split_replaces_only_the_parts_with_data(tmp_path, monkeypat
 def test_config_logging_one_rotating_formatted_file(tmp_path, monkeypatch):
     """Each record lands once, formatted; lines below the level from loggers set lower (pacsys) stay out;
     a second call replaces the handler; the file rolls over at 1 GB, 1,000 old files kept (1.10.1)."""
-    from logging.handlers import RotatingFileHandler
     monkeypatch.chdir(tmp_path)
     root = logging.getLogger()
     saved = (root.handlers[:], root.level)

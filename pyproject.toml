@@ -56,3 +56,7 @@ lint = """flake8 . --exclude .pixi,.git,dist --count --select=E9,F63,F7,F82 --sh
 build = "python -m build"
 deploy = { cmd = "scp dist/* chablis.fnal.gov:/usr/local/www/data/pip3/datalogger-to-ml/", depends-on = ["build"] }
 clean = "rm -rf dist build __pycache__ datalogger_to_ml/__pycache__ datalogger_to_ml/dpm_data/__pycache__ nanny.log"
+
+[tool.pytest.ini_options]
+# ACNET device names (A:ONE) are not Python identifiers; HDF5 output keys them so by design.
+filterwarnings = ["ignore::tables.NaturalNameWarning"]
