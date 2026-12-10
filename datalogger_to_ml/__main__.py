@@ -177,6 +177,18 @@ def main():
         help='Output file format (default: output.format in config.yaml, else hdf5).'
     )
     dump_parser.add_argument(
+        'input-file',
+        nargs='?',
+        type=Path,
+        help='Binary file input of dump (or -i).'
+    )
+    dump_parser.add_argument(
+        'output-file',
+        nargs='?',
+        type=Path,
+        help='Text output of binary dump (or -o).'
+    )
+    dump_parser.add_argument(
         '-i',
         '--input-file',
         type=Path,

@@ -4,7 +4,7 @@ CLI for requesting AD Controls data logger data and transforming those to the de
 
 ## Installation
 
-In your environment, run `pip install --extra-index-url https://www-bd.fnal.gov/pip3 datalogger-to-ml`. This will install this package as a command line tool. You should now be able to run `datalogger-to-ml --help` to see what commands are available.
+In your environment, run `pip install git+https://github.com/fermi-ad/datalogger-to-ml.git`. (The AD pip index, `https://www-bd.fnal.gov/pip3`, holds only versions up to 1.2.4.) This will install this package as a command line tool. You should now be able to run `datalogger-to-ml --help` to see what commands are available.
 
 For development, or to run it without managing an environment, use [pixi](https://pixi.sh): `pixi install` creates the environment from `pyproject.toml` and `pixi.lock`, and `pixi run datalogger-to-ml --help` runs the tool in it.
 
