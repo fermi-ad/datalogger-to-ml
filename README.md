@@ -124,7 +124,9 @@ the other:
   down: the run stops with no file for that window, which the next run asks for again. A window with more than
   `max-failed` failed channels is not delivered; with fewer, the failed requests are listed in the file's Parquet
   metadata (`datalogger_to_ml.failed_requests`). Status replies from the archive are kept in
-  `datalogger_to_ml.status_replies`.
+  `datalogger_to_ml.status_replies` and are not asked again, but a channel answered only with a status counts
+  toward `breaker` and `max-failed` as a failure does (1.11.1): a broken archive that answers every channel with a
+  status leaves the hour for the next run instead of delivering an empty file.
 - **Deadline.** `deadline` (or `--deadline`), an ISO 8601 duration, stops starting new windows after that much run
   time, so an hourly run ends before the next. It works for any source.
 

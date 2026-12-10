@@ -22,6 +22,9 @@ Failsafe rules, so that a troubled gateway costs at most the EPICS hours it touc
   Parquet metadata (key datalogger_to_ml.failed_requests, JSON), so a reader or the catalog can see them.
 - A status reply from the archive (e.g. an unknown PV) is the archive's answer, not a transport failure: the
   channel counts as read, with no points, and the status goes in the metadata (datalogger_to_ml.status_replies).
+  It is not asked again. But a channel answered only with a status counts toward the breaker and max-failed, as a
+  failure does: when the archive itself breaks it answers every channel with a status (-3312 for all 420 channels
+  that answered, 2026-12-10 20Z), and that hour must be left for the next run, not written as an empty file.
 - Reads are anonymous: no login, and nothing here can write a setting.
 
 The archive records on change. Asked for a window, it also returns the last value before the window starts,
@@ -155,7 +158,7 @@ def get_data(start_date, end_date, device_file, output_file, config=None, client
     cfg = settings(config)
     requests = read_requests(device_file)
     start, end = _epoch(start_date), _epoch(end_date)
-    results, failed, statuses = {}, [], {}
+    results, failed, statuses, status_only = {}, [], {}, []
     in_a_row = 0
     client = (client_factory or default_client)()
     try:
@@ -174,14 +177,19 @@ def get_data(start_date, end_date, device_file, output_file, config=None, client
                 results[request] = points
                 if status:
                     statuses[request] = sorted(set(status))
-                in_a_row = 0
+                if status and not points:
+                    status_only.append(request)
+                    in_a_row += 1
+                else:
+                    in_a_row = 0
                 break
             else:
                 failed.append(request)
                 in_a_row += 1
-                if in_a_row >= int(cfg['breaker']):
-                    raise GatewayDown(f'{in_a_row} channels in a row failed every try (last {request}); '
-                                      'gateway taken as down, no file written')
+            if in_a_row >= int(cfg['breaker']):
+                raise GatewayDown(f'{in_a_row} channels in a row failed every try or answered only with a status '
+                                  f'(last {request}: {statuses.get(request, "failed")}); gateway or archive taken '
+                                  'as down, no file written')
     finally:
         close = getattr(client, 'close', None)
         if close:
@@ -189,9 +197,10 @@ def get_data(start_date, end_date, device_file, output_file, config=None, client
                 close()
             except Exception:  # noqa: BLE001
                 logger.debug('Closing the client failed', exc_info=True)
-    if len(failed) > int(cfg['max-failed']):
-        raise IncompleteWindow(f'{len(failed)} of {len(requests)} channels failed (max-failed '
-                               f'{cfg["max-failed"]}); no file written. First: {failed[:5]}')
+    if len(failed) + len(status_only) > int(cfg['max-failed']):
+        raise IncompleteWindow(f'{len(failed)} of {len(requests)} channels failed and {len(status_only)} answered '
+                               f'only with a status (max-failed {cfg["max-failed"]}); no file written. '
+                               f'First: {(failed + status_only)[:5]}')
     if failed:
         logger.warning('%s of %s channels failed and are missing from %s: %s', len(failed), len(requests),
                        output_file, failed)
