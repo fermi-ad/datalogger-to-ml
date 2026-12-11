@@ -1,8 +1,8 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """epics_data with a fake gateway client: py-gql-acsys is never imported here."""
 
+import fcntl
 import json
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -219,8 +219,6 @@ def test_gateway_down_stops_the_run_without_files(tmp_path, monkeypatch):
 
 def test_claims_are_per_list(tmp_path, monkeypatch):
     """An ACNET claim on an hour does not stop the EPICS run from pulling it."""
-    import fcntl
-    import os
     t = (datetime.now(UTC) - 2 * HOUR).replace(minute=0, second=0, microsecond=0)
     (tmp_path / 'claims').mkdir()
     fd = os.open(tmp_path / 'claims' / f'{nanny.name_output_file(t, HOUR)}.lock', os.O_CREAT | os.O_RDWR)
