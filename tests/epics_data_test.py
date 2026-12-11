@@ -248,23 +248,26 @@ def test_deadline_stops_starting_windows(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
-def test_status_only_channels_trip_the_breaker(tmp_path):
+
+def test_archive_answering_no_channel_with_data_writes_no_file(tmp_path):
     # 2026-12-10 20Z: the archive answered every channel with -3312 and an empty hour file was written
     requests = [f'A:N{i}@P,1000,true' for i in range(10)]
-    with pytest.raises(epics_data.GatewayDown):
+    with pytest.raises(epics_data.IncompleteWindow):
         run(tmp_path, {r: ['status'] for r in requests}, requests=requests)
     assert not (tmp_path / 'out.parquet').exists()
 
 
-def test_too_many_status_only_channels_write_no_file(tmp_path):
-    requests = ['A:S1', 'A:OK1', 'A:S2', 'A:OK2', 'A:S3']
-    with pytest.raises(epics_data.IncompleteWindow):
-        run(tmp_path, {r: ['status'] for r in requests if 'S' in r}, requests=requests, cfg={**FAST, 'max-failed': 2})
-    assert not (tmp_path / 'out.parquet').exists()
+def test_status_only_channels_never_cost_the_others_their_data(tmp_path, caplog):
+    # retired or mistyped PVs, many and in a row: one channel with data is enough for the file
+    requests = [f'A:S{i}' for i in range(8)] + ['A:OK']
+    summary, out, _ = run(tmp_path, {r: ['status'] for r in requests if 'S' in r}, requests=requests)
+    assert summary['failed'] == [] and len(summary['status_replies']) == 8
+    assert set(pd.read_parquet(out).device) == {'A:OK'}
+    assert sum('answered only with status' in m for m in caplog.messages) == 8
 
 
-def test_status_only_and_failures_in_a_row_count_together(tmp_path):
-    requests = ['A:S1', 'A:F1', 'A:S2', 'A:F2', 'A:S3']
-    behavior = {r: ['status' if 'S' in r else 'fail'] for r in requests}
-    with pytest.raises(epics_data.GatewayDown):
-        run(tmp_path, behavior, requests=requests, cfg={**FAST, 'max-failed': 9})
+def test_status_only_channels_do_not_trip_the_breaker_with_failures(tmp_path):
+    requests = ['A:S1', 'A:F1', 'A:S2', 'A:F2', 'A:S3', 'A:OK']
+    behavior = {r: ['status' if 'S' in r else 'fail'] for r in requests if 'OK' not in r}
+    summary, _, _ = run(tmp_path, behavior, requests=requests, cfg={**FAST, 'breaker': 3, 'max-failed': 9})
+    assert summary['failed'] == ['A:F1', 'A:F2']
