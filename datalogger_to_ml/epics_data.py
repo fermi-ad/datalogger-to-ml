@@ -141,10 +141,10 @@ def table_of(results):
                                                                        kind='stable', ignore_index=True)
 
 
-def write_parquet(table, output_file, failed, statuses):
+def write_parquet(table, output_file, failed, statuses, source='epics'):
     arrow = pa.Table.from_pandas(table, preserve_index=False)
     meta = dict(arrow.schema.metadata or {})
-    meta[b'datalogger_to_ml.source'] = b'epics'
+    meta[b'datalogger_to_ml.source'] = source.encode()
     meta[b'datalogger_to_ml.failed_requests'] = json.dumps(failed).encode()
     meta[b'datalogger_to_ml.status_replies'] = json.dumps(statuses).encode()
     pq.write_table(arrow.replace_schema_metadata(meta), output_file)

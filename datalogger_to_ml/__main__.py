@@ -8,6 +8,7 @@ from . import h5_dump
 from . import nanny
 from . import h5_validator
 from . import catalog
+from . import live
 from .dpm_data.dpm_data import IMPLEMENTED_OUTPUT_FORMATS
 
 # https://packaging.python.org/guides/single-sourcing-package-version/#single-sourcing-the-version
@@ -64,6 +65,31 @@ def main():
         help='Index output files and per-device statistics in an SQLite catalog'
     )
     catalog_parser.set_defaults(func=catalog.build)
+    live_parser = subparsers.add_parser(
+        'live',
+        help='Record live readings of a request list, one file per window, until stopped'
+    )
+    live_parser.set_defaults(func=live.run)
+    live_parser.add_argument('-r', '--requests-list', type=str, help='Input file with line separated DRF requests')
+    live_parser.add_argument('-l', '--list-version', type=str, help='List version for tracking list changes')
+    live_parser.add_argument('-o', '--output-path', type=Path, help='Output directory for completed files')
+    live_parser.add_argument(
+        '--list-name',
+        help='Name of the request list (lower-case letters and digits; required, here or as local.name in config.yaml)'
+    )
+    live_parser.add_argument(
+        '--duration',
+        type=str,
+        help=('Length of each file\'s window, an ISO 8601 duration without the P, aligned to UTC '
+              '(e.g. T1H, T1M; default: duration in config.yaml, else T1H)')
+    )
+    live_parser.add_argument('--dpm-host', type=str, help='DPM proxy host (default: pacsys\'s, acsys-proxy.fnal.gov)')
+    live_parser.add_argument(
+        '--stall',
+        type=float,
+        help=('Seconds without any reading before the stream is taken as stalled and subscribed again '
+              '(default: live.stall in config.yaml, else 120)')
+    )
     catalog_parser.add_argument(
         'catalog-path',
         nargs='?',

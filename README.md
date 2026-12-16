@@ -180,6 +180,53 @@ The `-o` and `--output-path` flags allow users to set the location of the output
 
 The `--run-once` flag disables the "get data to now" feature.
 
+### Live (1.12.0)
+
+`datalogger-to-ml live` records live readings instead of logger history: it subscribes through DPM to every
+request in the list and runs until stopped (`datalogger_to_ml/live.py`). A request with no `<-LOGGER` source, such
+as `C:5LL80H@P,1000,true`, is served live at its own event, so a nanny request list works unchanged. It also reads
+channels that no logger list keeps.
+
+- **Files.** The nanny's long table (`device`, `Timestamps` in microseconds, `Data`), one file per window of
+  `duration` (default `T1H`; `T1M` gives minute files for a live consumer), aligned to UTC, in the nanny's folders and
+  names: `<START>-<name>-<version>.parquet`. Each reading goes into the window of its own timestamp, and a window is
+  delivered 5 s after it ends, through the workbench. Array devices become `device[i]` series, as in the logger
+  files. The metadata keys are `datalogger_to_ml.source` (`live`) and `datalogger_to_ml.status_replies` (readings
+  with a nonzero ACNET status, as `"facility error"`).
+- **A list name is required** (`--list-name` or `local.name`), so live files never count as a logger list's windows.
+  Prefer a separate output path from the nanny's, so nothing reading the nanny's files mixes the two.
+- **Nothing missed is read again.** DPM serves the present only, so time the process was down is lost. Run it
+  beside the logger pulls, not instead of them.
+- **Restarts.** After a stream error or a stall (no reading for `stall` seconds, default 120), it subscribes
+  again, 5 s x (failures in a row + 1) later. After 10 subscriptions in a row with no reading it exits with status
+  1; SIGINT or SIGTERM ends it with status 0. Either way the windows begun so far are delivered. A run that writes
+  into a window already holding a file merges with it, dropping repeated rows, so a restart loses only its
+  downtime. Set `stall` above the slowest event in the list. These defaults are untested guesses.
+- **Read only.** The DPM backend is made without credentials: reads need none, and it cannot write a setting.
+- **Running it.** Keep one copy alive with cron and `flock`, in a folder of its own: the config is read from
+  `./config.yaml` and the log goes to `./nanny.log`.
+
+```sh
+* * * * * cd /path/to/live && flock -n .live.lock datalogger-to-ml live >> live-cron.log 2>&1
+```
+
+```yaml
+---
+  local:
+    file: live_requests.txt   # one DRF per line, no <-LOGGER source
+    version: 0.1.0
+    name: live                # files <START>-live-0_1_0.parquet
+  duration: T1H
+  output:
+    path: /data/live          # apart from the nanny's output
+  live:
+    stall: 120                # s without any reading before subscribing again
+    # dpm-host: acsys-proxy.fnal.gov
+```
+
+`--requests-list`, `--list-version`, `--output-path`, `--list-name`, `--duration` (e.g. `T1M`), `--dpm-host`, and
+`--stall` override the config.
+
 ### Validate
 
 The `validate` sub-command is a simple program that takes a path and checks that every `*.h5` and `*.parquet` file under it, subfolders included, can be read.
